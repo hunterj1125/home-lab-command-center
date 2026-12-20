@@ -1,0 +1,24 @@
+services:
+  command-center:
+    build: .
+    container_name: home-lab-command-center
+    ports:
+      - "8791:8791"
+    restart: unless-stopped
+
+    # --- Optional extras, all off by default. Uncomment what you want. ---
+    #
+    # Use your own config file (copy config.example.json to config.json
+    # and edit it first), and/or give the Docker panel read access to the
+    # host's Docker socket so it can list containers. Socket trade-off:
+    # anything that can open this dashboard can then see your container
+    # names, images, and ports.
+    # volumes:
+    #   - ./config.json:/app/config.json:ro
+    #   - /var/run/docker.sock:/var/run/docker.sock:ro
+    #
+    # LAN panel: the neighbor table lives on the host's network, so the
+    # container needs host networking to see it. With host networking the
+    # "ports:" mapping above is ignored and the app listens on the host's
+    # port 8791 (or the port in your config) directly.
+    # network_mode: host

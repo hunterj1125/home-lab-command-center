@@ -1,0 +1,1 @@
+{"lan_network":"192.168.1.0/24","n8n_url":"http://localhost:5678/healthz","panels":{"docker":true,"lan":true,"n8n":true,"system":true,"tailscale":true},"port":8791}

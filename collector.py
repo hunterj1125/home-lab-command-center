@@ -4,8 +4,15 @@
 Each function returns a dict. Every collector degrades honestly: on any
 failure it returns {"available": False, "reason": "..."} instead of raising.
 Standard library only.
+
+Settings come from config.json next to this file (see config.example.json).
+With no config file at all, the defaults below apply: System and Docker
+panels on, the rest off, port 8791. The config path can be overridden with
+the COMMAND_CENTER_CONFIG environment variable.
 """
 
+import http.client
+import ipaddress
 import json
 import os
 import shutil
@@ -13,6 +20,48 @@ import socket
 import subprocess
 import urllib.request
 import urllib.error
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+DEFAULT_CONFIG = {
+    "port": 8791,
+    "panels": {
+        "system": True,
+        "docker": True,
+        "n8n": False,
+        "lan": False,
+        "tailscale": False,
+    },
+    "lan_network": "",
+    "n8n_url": "http://localhost:5678/healthz",
+}
+
+
+def load_config():
+    """Defaults merged with config.json. A missing or broken config file
+    falls back to the defaults rather than crashing the dashboard."""
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))  # deep copy
+    path = os.environ.get("COMMAND_CENTER_CONFIG") or os.path.join(HERE, "config.json")
+    try:
+        with open(path) as f:
+            user = json.load(f)
+    except FileNotFoundError:
+        return cfg
+    except Exception:
+        return cfg
+    if not isinstance(user, dict):
+        return cfg
+    if isinstance(user.get("port"), int):
+        cfg["port"] = user["port"]
+    if isinstance(user.get("panels"), dict):
+        for key in cfg["panels"]:
+            if isinstance(user["panels"].get(key), bool):
+                cfg["panels"][key] = user["panels"][key]
+    if isinstance(user.get("lan_network"), str):
+        cfg["lan_network"] = user["lan_network"]
+    if isinstance(user.get("n8n_url"), str) and user["n8n_url"]:
+        cfg["n8n_url"] = user["n8n_url"]
+    return cfg
 
 
 def _run(cmd, timeout=8):
@@ -88,7 +137,7 @@ def system_health():
         return {"available": False, "reason": str(e)}
 
 
-def docker_containers():
+def _docker_via_cli():
     rc, out, err = _run(
         ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"]
     )
@@ -111,6 +160,68 @@ def docker_containers():
             {"name": parts[0], "image": parts[1], "status": parts[2], "ports": parts[3]}
         )
     return {"available": True, "containers": containers, "count": len(containers)}
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """Minimal HTTP-over-unix-socket connection, standard library only.
+    Used to talk to the Docker API when only the socket is available
+    (for example inside a container with the socket mounted)."""
+
+    def __init__(self, socket_path, timeout=8):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._socket_path)
+        self.sock = s
+
+
+def _docker_via_socket(path="/var/run/docker.sock"):
+    if not os.path.exists(path):
+        return {
+            "available": False,
+            "reason": "docker CLI not installed and no Docker socket at %s" % path,
+        }
+    try:
+        conn = _UnixHTTPConnection(path, timeout=8)
+        conn.request("GET", "/containers/json?all=1")
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", "replace")
+        conn.close()
+        if resp.status != 200:
+            return {"available": False, "reason": "Docker API returned HTTP %s" % resp.status}
+        items = json.loads(body)
+    except Exception as e:  # noqa: BLE001
+        return {"available": False, "reason": "could not read Docker socket: %s" % e}
+    containers = []
+    for item in items:
+        names = item.get("Names") or [""]
+        ports = []
+        for p in item.get("Ports") or []:
+            private = p.get("PrivatePort")
+            public = p.get("PublicPort")
+            ptype = p.get("Type", "tcp")
+            if public:
+                ports.append("%s:%s->%s/%s" % (p.get("IP", ""), public, private, ptype))
+            elif private:
+                ports.append("%s/%s" % (private, ptype))
+        containers.append(
+            {
+                "name": names[0].lstrip("/"),
+                "image": item.get("Image", ""),
+                "status": item.get("Status", ""),
+                "ports": ", ".join(ports),
+            }
+        )
+    return {"available": True, "containers": containers, "count": len(containers)}
+
+
+def docker_containers():
+    if shutil.which("docker"):
+        return _docker_via_cli()
+    return _docker_via_socket()
 
 
 def n8n_health(url="http://localhost:5678/healthz", timeout=4):
@@ -137,9 +248,29 @@ def n8n_health(url="http://localhost:5678/healthz", timeout=4):
         return {"available": False, "url": url, "up": False, "reason": str(e)}
 
 
-def lan_devices():
+def _filter_network(devices, network):
+    """Keep only devices inside the configured network (for example
+    192.168.1.0/24). An empty network keeps everything."""
+    if not network:
+        return devices, None
+    try:
+        net = ipaddress.ip_network(network, strict=False)
+    except ValueError:
+        return None, "lan_network in config is not a valid network: %s" % network
+    kept = []
+    for d in devices:
+        try:
+            if ipaddress.ip_address(d["ip"]) in net:
+                kept.append(d)
+        except ValueError:
+            continue
+    return kept, None
+
+
+def lan_devices(network=""):
     rc, out, err = _run(["ip", "neigh", "show"])
     devices = []
+    source_error = ""
     if rc == 0 and out.strip():
         for line in out.strip().splitlines():
             parts = line.split()
@@ -154,30 +285,39 @@ def lan_devices():
             if "dev" in parts:
                 dev = parts[parts.index("dev") + 1]
             devices.append({"ip": ip, "mac": mac, "state": state, "interface": dev})
-        return {"available": True, "devices": devices, "count": len(devices)}
-    # Fallback: /proc/net/arp
-    try:
-        with open("/proc/net/arp") as f:
-            lines = f.read().strip().splitlines()[1:]
-        for line in lines:
-            parts = line.split()
-            if len(parts) >= 6:
-                devices.append(
-                    {
-                        "ip": parts[0],
-                        "mac": parts[3],
-                        "state": "arp",
-                        "interface": parts[5],
-                    }
-                )
-        if devices:
-            return {"available": True, "devices": devices, "count": len(devices)}
-        return {"available": False, "reason": "ip neigh returned nothing and ARP table is empty"}
-    except Exception as e:  # noqa: BLE001
+    else:
+        # Fallback: /proc/net/arp
+        try:
+            with open("/proc/net/arp") as f:
+                lines = f.read().strip().splitlines()[1:]
+            for line in lines:
+                parts = line.split()
+                if len(parts) >= 6:
+                    devices.append(
+                        {
+                            "ip": parts[0],
+                            "mac": parts[3],
+                            "state": "arp",
+                            "interface": parts[5],
+                        }
+                    )
+        except Exception as e:  # noqa: BLE001
+            source_error = "ip neigh failed (%s); /proc/net/arp unreadable (%s)" % (
+                (err or "").strip(),
+                e,
+            )
+    if not devices:
         return {
             "available": False,
-            "reason": "ip neigh failed (%s); /proc/net/arp unreadable (%s)" % (err.strip(), e),
+            "reason": source_error or "neighbor table is empty (no devices seen yet)",
         }
+    devices, filter_error = _filter_network(devices, network)
+    if filter_error:
+        return {"available": False, "reason": filter_error}
+    result = {"available": True, "devices": devices, "count": len(devices)}
+    if network:
+        result["network"] = network
+    return result
 
 
 def tailscale_status():
@@ -223,14 +363,24 @@ def tailscale_status():
     }
 
 
-def collect_all():
-    return {
-        "system": system_health(),
-        "docker": docker_containers(),
-        "n8n": n8n_health(),
-        "lan": lan_devices(),
-        "tailscale": tailscale_status(),
-    }
+def collect_all(cfg=None):
+    """Collect only the panels the config enables. Disabled panels are
+    simply absent from the result, and the dashboard hides them."""
+    if cfg is None:
+        cfg = load_config()
+    panels = cfg["panels"]
+    out = {}
+    if panels.get("system"):
+        out["system"] = system_health()
+    if panels.get("docker"):
+        out["docker"] = docker_containers()
+    if panels.get("n8n"):
+        out["n8n"] = n8n_health(cfg["n8n_url"])
+    if panels.get("lan"):
+        out["lan"] = lan_devices(cfg["lan_network"])
+    if panels.get("tailscale"):
+        out["tailscale"] = tailscale_status()
+    return out
 
 
 if __name__ == "__main__":

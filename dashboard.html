@@ -28,11 +28,11 @@
 <h1>Home Lab Command Center</h1>
 <div class="sub">Auto-refreshes every 30 seconds. Last update: <span id="updated">loading...</span></div>
 <div class="grid">
-  <div class="panel"><h2>System</h2><div id="system">loading...</div></div>
-  <div class="panel"><h2>Docker</h2><div id="docker">loading...</div></div>
-  <div class="panel"><h2>n8n</h2><div id="n8n">loading...</div></div>
-  <div class="panel"><h2>LAN Devices</h2><div id="lan">loading...</div></div>
-  <div class="panel"><h2>Tailscale</h2><div id="tailscale">loading...</div></div>
+  <div class="panel" id="panel-system"><h2>System</h2><div id="system">loading...</div></div>
+  <div class="panel" id="panel-docker"><h2>Docker</h2><div id="docker">loading...</div></div>
+  <div class="panel" id="panel-n8n"><h2>n8n</h2><div id="n8n">loading...</div></div>
+  <div class="panel" id="panel-lan"><h2>LAN Devices</h2><div id="lan">loading...</div></div>
+  <div class="panel" id="panel-tailscale"><h2>Tailscale</h2><div id="tailscale">loading...</div></div>
 </div>
 <script>
 function esc(s){ return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
@@ -97,11 +97,14 @@ function renderTailscale(d){
 
 function refresh(){
   fetch("/api/status").then(function(r){ return r.json(); }).then(function(d){
-    document.getElementById("system").innerHTML = renderSystem(d.system);
-    document.getElementById("docker").innerHTML = renderDocker(d.docker);
-    document.getElementById("n8n").innerHTML = renderN8n(d.n8n);
-    document.getElementById("lan").innerHTML = renderLan(d.lan);
-    document.getElementById("tailscale").innerHTML = renderTailscale(d.tailscale);
+    var renderers = {system: renderSystem, docker: renderDocker, n8n: renderN8n,
+                     lan: renderLan, tailscale: renderTailscale};
+    Object.keys(renderers).forEach(function(key){
+      var panel = document.getElementById("panel-" + key);
+      if(d[key] === undefined){ panel.style.display = "none"; return; }
+      panel.style.display = "";
+      document.getElementById(key).innerHTML = renderers[key](d[key]);
+    });
     document.getElementById("updated").textContent = new Date().toLocaleTimeString();
   }).catch(function(e){
     document.getElementById("updated").textContent = "fetch failed: " + e;

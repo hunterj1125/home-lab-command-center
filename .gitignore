@@ -1,0 +1,6 @@
+# Your real config can contain your network details. Keep it local.
+config.json
+
+server.log
+__pycache__/
+*.pyc
