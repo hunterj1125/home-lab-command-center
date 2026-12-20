@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home Lab Command Center</title>
+<style>
+  body { background:#14171a; color:#d7dce1; font-family: ui-monospace, Menlo, Consolas, monospace;
+         margin:0; padding:20px; }
+  h1 { font-size:20px; margin:0 0 4px 0; font-weight:600; }
+  .sub { color:#8a939c; font-size:12px; margin-bottom:18px; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap:14px; }
+  .panel { background:#1c2025; border:1px solid #2c3238; border-radius:6px; padding:14px 16px; }
+  .panel h2 { font-size:14px; margin:0 0 10px 0; color:#9fc1e8; font-weight:600;
+              text-transform:uppercase; letter-spacing:0.05em; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  td, th { padding:3px 6px 3px 0; text-align:left; vertical-align:top; }
+  th { color:#8a939c; font-weight:500; }
+  .k { color:#8a939c; width:40%; }
+  .ok { color:#7fc97f; }
+  .bad { color:#e08a8a; }
+  .note { color:#c9a86a; font-size:13px; }
+  .bar { background:#2c3238; height:8px; border-radius:4px; margin:4px 0 8px 0; }
+  .bar > div { background:#5b8dc9; height:8px; border-radius:4px; }
+</style>
+</head>
+<body>
+<h1>Home Lab Command Center</h1>
+<div class="sub">Demo view with sample data. Last update: <span id="updated">loading...</span></div>
+<div class="grid">
+  <div class="panel"><h2>System</h2><div id="system">loading...</div></div>
+  <div class="panel"><h2>Docker</h2><div id="docker">loading...</div></div>
+  <div class="panel"><h2>n8n</h2><div id="n8n">loading...</div></div>
+  <div class="panel"><h2>LAN Devices</h2><div id="lan">loading...</div></div>
+  <div class="panel"><h2>Tailscale</h2><div id="tailscale">loading...</div></div>
+</div>
+<script>
+function esc(s){ return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+function gb(b){ if(b == null) return "unknown"; return (b/1073741824).toFixed(1) + " GB"; }
+function unavailable(reason){ return '<div class="note">unavailable: ' + esc(reason || "unknown reason") + '</div>'; }
+
+function renderSystem(d){
+  if(!d || d.available === false) return unavailable(d && d.reason);
+  var load = d.load ? d.load.join(" / ") : "unknown";
+  var h = "<table>";
+  h += "<tr><td class='k'>Hostname</td><td>" + esc(d.hostname) + "</td></tr>";
+  h += "<tr><td class='k'>Uptime</td><td>" + esc(d.uptime_human) + "</td></tr>";
+  h += "<tr><td class='k'>Load (1/5/15 min)</td><td>" + esc(load) + " on " + esc(d.cpu_count) + " CPUs</td></tr>";
+  h += "<tr><td class='k'>Memory</td><td>" + gb(d.memory_used_bytes) + " of " + gb(d.memory_total_bytes) + " used (" + esc(d.memory_used_pct) + "%)</td></tr>";
+  h += "</table><div class='bar'><div style='width:" + (d.memory_used_pct || 0) + "%'></div></div>";
+  h += "<table><tr><td class='k'>Disk /</td><td>" + gb(d.disk_used_bytes) + " of " + gb(d.disk_total_bytes) + " used (" + esc(d.disk_used_pct) + "%)</td></tr></table>";
+  h += "<div class='bar'><div style='width:" + (d.disk_used_pct || 0) + "%'></div></div>";
+  return h;
+}
+
+function renderDocker(d){
+  if(!d || d.available === false) return unavailable(d && d.reason);
+  if(!d.containers.length) return "<div>No containers found.</div>";
+  var h = "<table><tr><th>Name</th><th>Status</th><th>Ports</th></tr>";
+  d.containers.forEach(function(c){
+    var cls = /^Up/.test(c.status) ? "ok" : "bad";
+    h += "<tr><td>" + esc(c.name) + "<br><span style='color:#8a939c'>" + esc(c.image) + "</span></td><td class='" + cls + "'>" + esc(c.status) + "</td><td>" + esc(c.ports) + "</td></tr>";
+  });
+  return h + "</table>";
+}
+
+function renderN8n(d){
+  if(!d || d.available === false) return unavailable(d && d.reason);
+  var cls = d.up ? "ok" : "bad";
+  var word = d.up ? "UP" : "DOWN";
+  return "<table><tr><td class='k'>Status</td><td class='" + cls + "'>" + word + " (HTTP " + esc(d.http_status) + ")</td></tr>" +
+         "<tr><td class='k'>Health URL</td><td>" + esc(d.url) + "</td></tr>" +
+         "<tr><td class='k'>Response</td><td>" + esc(d.body) + "</td></tr></table>";
+}
+
+function renderLan(d){
+  if(!d || d.available === false) return unavailable(d && d.reason);
+  if(!d.devices.length) return "<div>No devices in the neighbor table.</div>";
+  var h = "<table><tr><th>IP</th><th>MAC</th><th>State</th></tr>";
+  d.devices.forEach(function(v){
+    h += "<tr><td>" + esc(v.ip) + "</td><td>" + esc(v.mac) + "</td><td>" + esc(v.state) + "</td></tr>";
+  });
+  return h + "</table>";
+}
+
+function renderTailscale(d){
+  if(!d || d.available === false) return unavailable(d && d.reason);
+  var h = "<table><tr><th>Node</th><th>Tailscale IP</th><th>Online</th></tr>";
+  d.nodes.forEach(function(n){
+    var cls = n.online ? "ok" : "bad";
+    var word = n.online ? "online" : "offline";
+    var label = esc(n.name) + (n.self ? " (this machine)" : "");
+    h += "<tr><td>" + label + "</td><td>" + esc((n.ips || []).join(", ")) + "</td><td class='" + cls + "'>" + word + "</td></tr>";
+  });
+  return h + "</table>";
+}
+
+function refresh(){
+  var d = SAMPLE;
+  document.getElementById("system").innerHTML = renderSystem(d.system);
+  document.getElementById("docker").innerHTML = renderDocker(d.docker);
+  document.getElementById("n8n").innerHTML = renderN8n(d.n8n);
+  document.getElementById("lan").innerHTML = renderLan(d.lan);
+  document.getElementById("tailscale").innerHTML = renderTailscale(d.tailscale);
+  document.getElementById("updated").textContent = "demo";
+}
+
+var SAMPLE = {
+  "system": {"available": true, "hostname": "home-server", "uptime_human": "5d 5h 39m",
+    "load": [0.35, 0.17, 0.11], "cpu_count": 4,
+    "memory_used_bytes": 2986627072, "memory_total_bytes": 7675441152, "memory_used_pct": 38.9,
+    "disk_used_bytes": 39639089152, "disk_total_bytes": 980105256960, "disk_used_pct": 4.0},
+  "docker": {"available": true, "containers": [
+    {"name": "n8n", "image": "n8n", "status": "Up 5 days", "ports": "5678"},
+    {"name": "gotenberg", "image": "gotenberg", "status": "Up 5 days", "ports": "3000"}]},
+  "n8n": {"available": true, "up": true, "http_status": 200,
+    "url": "http://localhost:5678/healthz", "body": "{\"status\":\"ok\"}"},
+  "lan": {"available": true, "devices": [
+    {"ip": "10.20.30.1", "mac": "xx:xx:xx:xx:xx:01", "state": "REACHABLE"},
+    {"ip": "10.20.30.101", "mac": "xx:xx:xx:xx:xx:02", "state": "REACHABLE"},
+    {"ip": "10.20.30.102", "mac": "xx:xx:xx:xx:xx:03", "state": "REACHABLE"},
+    {"ip": "10.20.30.115", "mac": "xx:xx:xx:xx:xx:04", "state": "STALE"},
+    {"ip": "10.20.30.120", "mac": "xx:xx:xx:xx:xx:05", "state": "REACHABLE"}]},
+  "tailscale": {"available": true, "nodes": [
+    {"name": "home-server", "ips": ["100.64.0.1"], "online": true, "self": true},
+    {"name": "phone", "ips": ["100.64.0.2"], "online": true},
+    {"name": "assistant", "ips": ["100.64.0.3"], "online": true}]}
+};
+refresh();
+</script>
+</body>
+</html>
